@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Auto Scan & Baca</title>
+<title>Asisten Tunanetra</title>
 
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@4/dist/tesseract.min.js"></script>
 
@@ -11,94 +11,124 @@
 body{
     background:#000;
     color:#fff;
-    text-align:center;
     font-family:Arial;
+    text-align:center;
+}
+h2{
+    margin-top:10px;
 }
 video{
     width:100%;
-    border-radius:10px;
+    border-radius:12px;
     margin-top:10px;
+}
+.status{
+    margin-top:10px;
+    font-size:14px;
+    color:#00e676;
 }
 </style>
 </head>
 
 <body>
 
-<h2>🔊 Auto Scan & Baca</h2>
+<h2>🔊 Asisten Tunanetra</h2>
+<p>Kamera akan membaca teks otomatis</p>
+
 <video id="video" autoplay></video>
-    
+<div class="status" id="status">Menyalakan kamera...</div>
+
 <script>
 const video = document.getElementById("video");
+const statusText = document.getElementById("status");
 
 let lastText = "";
+let isProcessing = false;
+
+// buka kamera
+async function startCamera(){
+    try{
+        const stream = await navigator.mediaDevices.getUserMedia({
+            video:{ facingMode:"environment" }
+        });
+        video.srcObject = stream;
+        statusText.innerText = "Kamera aktif";
+    }catch(e){
+        statusText.innerText = "Kamera gagal dibuka";
+    }
+}
+startCamera();
 
 // bersihkan teks
 function cleanText(text){
     return text
-        .replace(/[^a-zA-Z0-9\s]/g, "") // hapus simbol aneh
+        .replace(/[^a-zA-Z0-9\s]/g, "")
         .replace(/\s+/g, " ")
         .trim();
 }
 
-// ambil teks penting saja
-function simplifyText(text){
-    let words = text.split(" ");
+// ambil teks penting
+function ambilPenting(text){
+    text = text.toLowerCase();
 
-    // ambil max 6 kata saja
-    return words.slice(0,6).join(" ");
+    if(text.includes("gudang")) return "Gudang Garam";
+    if(text.includes("surya")) return "Surya";
+    if(text.includes("rokok")) return "Peringatan rokok";
+
+    // fallback ambil 3 kata pertama
+    let words = text.split(" ");
+    return words.slice(0,3).join(" ");
 }
 
 // suara
 function speak(text){
-    if(text && text !== lastText && text.length > 3){
+    if(!text || text === lastText || text.length < 3) return;
 
-        lastText = text;
+    lastText = text;
 
-        const msg = new SpeechSynthesisUtterance(text);
-        msg.lang = "id-ID";
-        msg.rate = 0.9; // lebih natural
-        msg.pitch = 1;
+    const msg = new SpeechSynthesisUtterance(text);
+    msg.lang = "id-ID";
+    msg.rate = 0.9;
 
-        speechSynthesis.cancel();
-        speechSynthesis.speak(msg);
-    }
+    speechSynthesis.cancel();
+    speechSynthesis.speak(msg);
 }
 
-// kamera
-async function startCamera(){
-    const stream = await navigator.mediaDevices.getUserMedia({
-        video:{ facingMode:"environment" }
-    });
-    video.srcObject = stream;
-}
-startCamera();
+// proses OCR
+async function scan(){
+    if(isProcessing || video.readyState !== 4) return;
 
-// scan tiap 2 detik
-setInterval(async () => {
+    isProcessing = true;
+    statusText.innerText = "Membaca...";
 
-    if(video.readyState === 4){
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
 
-        const canvas = document.createElement("canvas");
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(video,0,0);
 
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(video,0,0);
+    try{
+        const result = await Tesseract.recognize(canvas, 'ind');
+        let text = cleanText(result.data.text);
 
-        const result = await Tesseract.recognize(canvas, 'eng');
+        let penting = ambilPenting(text);
 
-        let raw = result.data.text;
+        speak(penting);
 
-        let clean = cleanText(raw);
-        let simple = simplifyText(clean);
+        statusText.innerText = "Terdeteksi: " + penting;
 
-        speak(simple);
+    }catch(e){
+        statusText.innerText = "Gagal membaca";
     }
 
-}, 2000);
+    isProcessing = false;
+}
+
+// scan tiap 3 detik (lebih stabil)
+setInterval(scan, 3000);
 
 </script>
-    
 
 </body>
 </html>
