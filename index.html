@@ -26,30 +26,52 @@ video{
 
 <h2>🔊 Auto Scan & Baca</h2>
 <video id="video" autoplay></video>
-
+    
 <script>
 const video = document.getElementById("video");
 
 let lastText = "";
 
-// buka kamera
-async function startCamera(){
-    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode:"environment" }});
-    video.srcObject = stream;
+// bersihkan teks
+function cleanText(text){
+    return text
+        .replace(/[^a-zA-Z0-9\s]/g, "") // hapus simbol aneh
+        .replace(/\s+/g, " ")
+        .trim();
 }
-startCamera();
 
-// fungsi baca suara
+// ambil teks penting saja
+function simplifyText(text){
+    let words = text.split(" ");
+
+    // ambil max 6 kata saja
+    return words.slice(0,6).join(" ");
+}
+
+// suara
 function speak(text){
-    if(text && text !== lastText){
+    if(text && text !== lastText && text.length > 3){
+
         lastText = text;
 
         const msg = new SpeechSynthesisUtterance(text);
         msg.lang = "id-ID";
+        msg.rate = 0.9; // lebih natural
+        msg.pitch = 1;
+
         speechSynthesis.cancel();
         speechSynthesis.speak(msg);
     }
 }
+
+// kamera
+async function startCamera(){
+    const stream = await navigator.mediaDevices.getUserMedia({
+        video:{ facingMode:"environment" }
+    });
+    video.srcObject = stream;
+}
+startCamera();
 
 // scan tiap 2 detik
 setInterval(async () => {
@@ -65,16 +87,18 @@ setInterval(async () => {
 
         const result = await Tesseract.recognize(canvas, 'eng');
 
-        let text = result.data.text.trim();
+        let raw = result.data.text;
 
-        if(text.length > 3){
-            speak(text);
-        }
+        let clean = cleanText(raw);
+        let simple = simplifyText(clean);
+
+        speak(simple);
     }
 
 }, 2000);
 
 </script>
+    
 
 </body>
 </html>
