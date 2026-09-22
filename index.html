@@ -83,14 +83,14 @@ button{
     <canvas id="overlay" class="overlay"></canvas>
 </div>
 
-<div class="status" id="status">Menyiapkan kamera dan model...</div>
+<div class="status" id="status" role="status" aria-live="polite">Menyiapkan kamera dan model...</div>
 
 <div class="panel">
-    <div id="instruction" class="info">Tekan Mulai untuk memulai.</div>
+    <div id="instruction" class="info" role="status" aria-live="assertive">Tekan Mulai untuk memulai.</div>
 </div>
 
-<button id="startBtn">▶ MULAI</button>
-<button id="stopBtn">■ BERHENTI</button>
+<button id="startBtn" type="button" aria-label="Mulai asisten kamera navigasi">▶ MULAI</button>
+<button id="stopBtn" type="button" aria-label="Berhenti dan matikan asisten kamera navigasi">■ BERHENTI</button>
 
 <div class="small">
     Gunakan sebagai alat bantu tambahan. Kamera tidak dapat menjamin bahwa jalur benar-benar aman.
@@ -156,19 +156,36 @@ const DANGER_OBJECTS = new Set([
     "suitcase","box"
 ]);
 
-function speak(text, force=false){
+function speak(text, force=false, priority="normal"){
     if(!text) return;
+
     const now = Date.now();
 
-    // Hindari suara berulang-ulang setiap beberapa ratus milidetik.
-    if(!force && text === lastSpoken && now-lastSpokenAt < 5000) return;
-    if(!force && now-lastSpokenAt < 1800) return;
+    // Pesan keselamatan boleh memotong pesan biasa.
+    if(priority === "danger"){
+        speechSynthesis.cancel();
+        lastSpoken = text;
+        lastSpokenAt = now;
+        try{
+            const msg = new SpeechSynthesisUtterance(text);
+            msg.lang = "id-ID";
+            msg.rate = 0.88;
+            msg.pitch = 1;
+            msg.volume = 1;
+            speechSynthesis.speak(msg);
+        }catch(e){}
+        return;
+    }
+
+    // Hindari pengulangan yang mengganggu.
+    if(!force && text === lastSpoken && now-lastSpokenAt < 4500) return;
+    if(!force && now-lastSpokenAt < 1500) return;
 
     lastSpoken = text;
     lastSpokenAt = now;
 
     try{
-        speechSynthesis.cancel();
+        if(priority === "important") speechSynthesis.cancel();
         const msg = new SpeechSynthesisUtterance(text);
         msg.lang = "id-ID";
         msg.rate = 0.88;
@@ -222,18 +239,73 @@ function distanceLevel(p){
     return "jauh";
 }
 
+/*
+ * Membagi kamera menjadi 5 zona.
+ * Ini bukan jaminan jalur aman; hanya menyatakan apa yang terlihat
+ * dan terdeteksi oleh kamera/model.
+ */
+function zoneOf(cx, vw){
+    const ratio = cx / vw;
+    if(ratio < 0.20) return "kiri jauh";
+    if(ratio < 0.40) return "kiri";
+    if(ratio <= 0.60) return "tengah";
+    if(ratio <= 0.80) return "kanan";
+    return "kanan jauh";
+}
+
+function isRelevantObstacle(p){
+    return DANGER_OBJECTS.has(p.class);
+}
+
+function obstacleScore(p, vw, vh){
+    const area = p.area;
+    const bottomRatio = p.bottom / vh;
+    const centerDistance = Math.abs(p.cx - vw/2) / (vw/2);
+
+    // Objek besar, dekat bagian bawah, dan dekat tengah lebih penting.
+    return (area * 0.58) +
+           (bottomRatio * 0.27) +
+           ((1-centerDistance) * 0.15);
+}
+
+function makeZoneLoads(useful){
+    const loads = {
+        "kiri jauh":0,
+        "kiri":0,
+        "tengah":0,
+        "kanan":0,
+        "kanan jauh":0
+    };
+
+    useful.forEach(p=>{
+        loads[p.zone] += p.area;
+    });
+
+    return loads;
+}
+
+function chooseClearSide(loads){
+    const left = loads["kiri jauh"] + loads["kiri"];
+    const right = loads["kanan"] + loads["kanan jauh"];
+
+    // Jangan memberi instruksi berpindah jika kedua sisi sama-sama padat.
+    if(left > 0.14 && right > 0.14) return null;
+
+    return left <= right ? "kiri" : "kanan";
+}
+
 function objectInstruction(predictions){
     if(!predictions.length){
         return {
-            speech:"Jalur depan belum mendeteksi benda. Tetap hati-hati dan berjalan perlahan.",
-            display:"Tidak ada benda yang terdeteksi dengan cukup yakin."
+            speech:"Tidak ada benda yang terdeteksi dengan cukup yakin. Tetap berjalan perlahan dan hati-hati.",
+            display:"Tidak ada benda terdeteksi.",
+            priority:"normal"
         };
     }
 
     const vw = video.videoWidth || 1;
     const vh = video.videoHeight || 1;
 
-    // Hanya benda dengan confidence cukup tinggi.
     const useful = predictions
         .filter(p => p.score >= 0.48)
         .map(p=>{
@@ -241,78 +313,128 @@ function objectInstruction(predictions){
             const cy = p.bbox[1] + p.bbox[3]/2;
             const bottom = p.bbox[1] + p.bbox[3];
             const area = (p.bbox[2]*p.bbox[3])/(vw*vh);
-            let side = cx < vw*0.35 ? "kiri" : cx > vw*0.65 ? "kanan" : "tengah";
-            return {...p,cx,cy,bottom,area,side};
+            return {
+                ...p,
+                cx, cy, bottom, area,
+                zone: zoneOf(cx,vw)
+            };
         });
 
     if(!useful.length){
         return {
             speech:"Saya belum yakin dengan benda yang terlihat. Hati-hati.",
-            display:"Deteksi belum cukup yakin."
+            display:"Deteksi belum cukup yakin.",
+            priority:"normal"
         };
     }
 
-    // Prioritaskan benda besar dan berada di bagian bawah gambar,
-    // karena biasanya lebih relevan sebagai penghalang jalur berjalan.
     const obstacles = useful
-        .filter(p => DANGER_OBJECTS.has(p.class))
-        .sort((a,b)=>
-            ((b.area*0.7)+(b.bottom/vh*0.3)) -
-            ((a.area*0.7)+(a.bottom/vh*0.3))
-        );
+        .filter(isRelevantObstacle)
+        .sort((a,b)=>obstacleScore(b,vw,vh)-obstacleScore(a,vw,vh));
 
     const primary = obstacles[0] || useful[0];
     const name = OBJECT_NAMES[primary.class] || primary.class;
     const distance = distanceLevel(primary);
+    const loads = makeZoneLoads(useful);
 
-    // Penghalang yang besar dan berada di tengah dianggap menghalangi jalur.
-    if(primary.side === "tengah" && primary.area > 0.10){
-        // Lihat apakah kiri atau kanan lebih bebas dari benda besar.
-        const leftLoad = useful
-            .filter(p=>p.cx < vw*0.45)
-            .reduce((s,p)=>s+p.area,0);
-        const rightLoad = useful
-            .filter(p=>p.cx > vw*0.55)
-            .reduce((s,p)=>s+p.area,0);
-
-        if(primary.area > 0.22){
-            return {
-                speech:`Berhenti. Ada ${name} ${distance} tepat di depan.`,
-                display:`⚠️ BERHENTI — ${name} ${distance} di depan.`
-            };
-        }
-
-        if(leftLoad < rightLoad){
-            return {
-                speech:`Ada ${name} ${distance} di depan. Geser ke kiri untuk melewatinya.`,
-                display:`⚠️ ${name} ${distance} di depan — geser ke kiri.`
-            };
-        }else{
-            return {
-                speech:`Ada ${name} ${distance} di depan. Geser ke kanan untuk melewatinya.`,
-                display:`⚠️ ${name} ${distance} di depan — geser ke kanan.`
-            };
-        }
-    }
-
-    if(primary.side === "kiri"){
+    // BAHAYA UTAMA: benda sangat besar dan dekat di tengah.
+    if(primary.zone === "tengah" && primary.area > 0.22){
         return {
-            speech:`Ada ${name} di sebelah kiri. Tetap di kanan dan berjalan perlahan.`,
-            display:`${name} di kiri — tetap di kanan.`
+            speech:`Berhenti. Ada ${name} sangat dekat tepat di depan.`,
+            display:`⚠️ BERHENTI — ${name} sangat dekat di depan.`,
+            priority:"danger"
         };
     }
 
-    if(primary.side === "kanan"){
+    // Objek besar di tengah: pilih sisi hanya jika sisi tersebut relatif lebih kosong.
+    if(primary.zone === "tengah" && primary.area > 0.10){
+        const side = chooseClearSide(loads);
+
+        if(side === "kiri"){
+            return {
+                speech:`Ada ${name} ${distance} di depan. Geser perlahan ke kiri. Periksa kembali setelah bergeser.`,
+                display:`⚠️ ${name} ${distance} di depan — geser perlahan ke kiri.`,
+                priority:"important"
+            };
+        }
+
+        if(side === "kanan"){
+            return {
+                speech:`Ada ${name} ${distance} di depan. Geser perlahan ke kanan. Periksa kembali setelah bergeser.`,
+                display:`⚠️ ${name} ${distance} di depan — geser perlahan ke kanan.`,
+                priority:"important"
+            };
+        }
+
         return {
-            speech:`Ada ${name} di sebelah kanan. Tetap di kiri dan berjalan perlahan.`,
-            display:`${name} di kanan — tetap di kiri.`
+            speech:`Berhati-hati. Ada ${name} ${distance} tepat di depan. Jangan bergeser sebelum jalur terlihat lebih jelas.`,
+            display:`⚠️ ${name} ${distance} di depan — jalur samping belum jelas.`,
+            priority:"danger"
+        };
+    }
+
+    // Objek dekat di sisi pengguna: peringatan arah yang lebih spesifik.
+    if(primary.zone === "kiri" || primary.zone === "kiri jauh"){
+        return {
+            speech:`Ada ${name} ${distance} di sebelah kiri. Jangan mendekat ke kiri. Berjalan perlahan.`,
+            display:`${name} ${distance} di kiri — jangan mendekat.`,
+            priority: distance === "sangat dekat" ? "danger" : "normal"
+        };
+    }
+
+    if(primary.zone === "kanan" || primary.zone === "kanan jauh"){
+        return {
+            speech:`Ada ${name} ${distance} di sebelah kanan. Jangan mendekat ke kanan. Berjalan perlahan.`,
+            display:`${name} ${distance} di kanan — jangan mendekat.`,
+            priority: distance === "sangat dekat" ? "danger" : "normal"
         };
     }
 
     return {
         speech:`Ada ${name} ${distance} di depan. Hati-hati.`,
-        display:`${name} ${distance} di depan.`
+        display:`${name} ${distance} di depan.`,
+        priority:"normal"
     };
+}
+
+async function scanObjects(){
+    if(!detector || !running || video.readyState !== 4) return;
+
+    try{
+        const predictions = await detector.detect(video);
+        drawDetections(predictions);
+
+        const nav = objectInstruction(predictions);
+        instruction.innerText = nav.display;
+
+        // Navigasi selalu diproses lebih dulu daripada OCR.
+        speak(nav.speech, false, nav.priority);
+    }catch(e){
+        console.error(e);
+    }
+}
+
+async function scanText(){
+    if(!running || video.readyState !== 4) return;
+
+    try{
+        const canvas = document.createElement("canvas");
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(video,0,0);
+
+        const result = await Tesseract.recognize(canvas, "ind");
+        const text = cleanText(result.data.text);
+
+        if(text.length >= 3){
+            instruction.innerText = "Tulisan: " + text;
+            // OCR tidak memotong atau mengarang isi tulisan.
+            speak(`Tulisan yang terlihat: ${text}`, false, "important");
+        }
+    }catch(e){
+        console.error("OCR:",e);
+    }
 }
 
 async function scanObjects(){
@@ -360,16 +482,16 @@ async function processingLoop(){
 
     const now = Date.now();
 
-    // Deteksi benda lebih sering daripada OCR.
-    if(now-lastObjectScan >= 1200 && !processing){
+    // Navigasi diprioritaskan. Deteksi benda dibuat lebih sering.
+    if(now-lastObjectScan >= 700 && !processing){
         processing = true;
         lastObjectScan = now;
         await scanObjects();
         processing = false;
     }
 
-    // OCR lebih berat, jadi tidak dilakukan terlalu sering.
-    if(now-lastOCRScan >= 6500 && !processing){
+    // OCR tetap berkala dan hanya berjalan ketika deteksi navigasi sedang tidak aktif.
+    if(now-lastOCRScan >= 8000 && !processing){
         processing = true;
         lastOCRScan = now;
         await scanText();
@@ -407,13 +529,13 @@ async function startCamera(){
         running = true;
         statusText.innerText = "Kamera aktif — mulai membaca lingkungan.";
         instruction.innerText = "Arahkan kamera ke jalan atau benda di depan.";
-        speak("Kamera aktif. Arahkan kamera ke depan.", true);
+        speak("Kamera aktif. Arahkan kamera ke depan. Berjalan perlahan. Dengarkan peringatan.", true, "important");
         requestAnimationFrame(processingLoop);
 
     }catch(e){
         console.error(e);
         statusText.innerText = "Kamera atau model gagal dibuka. Pastikan izin kamera diberikan.";
-        speak("Kamera gagal dibuka. Periksa izin kamera dan koneksi internet.", true);
+        speak("Kamera gagal dibuka. Periksa izin kamera dan koneksi internet.", true, "danger");
     }
 }
 
