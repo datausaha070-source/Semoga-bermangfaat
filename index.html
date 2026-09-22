@@ -3,11 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Asisten Tunanetra - Kamera Navigasi</title>
+<title>Asisten Tunanetra - Kamera & Suara</title>
 
-<!-- OCR untuk membaca tulisan -->
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@4/dist/tesseract.min.js"></script>
-<!-- Deteksi benda umum langsung di browser -->
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
 
@@ -20,13 +18,13 @@ body{
     font-family:Arial,sans-serif;
     text-align:center;
 }
-h2{margin:12px 8px 4px}
-p{margin:4px 10px 10px;color:#bbb}
-.camera-wrap{
+h2{margin:14px 8px 5px}
+p{margin:4px 12px 12px;color:#bbb}
+.camera{
     position:relative;
     width:100%;
-    overflow:hidden;
     background:#111;
+    overflow:hidden;
 }
 video{
     display:block;
@@ -34,7 +32,7 @@ video{
     min-height:300px;
     object-fit:cover;
 }
-canvas.overlay{
+canvas{
     position:absolute;
     inset:0;
     width:100%;
@@ -42,70 +40,565 @@ canvas.overlay{
     pointer-events:none;
 }
 .status{
+    min-height:42px;
     padding:10px;
     color:#00e676;
     font-size:15px;
-    min-height:40px;
 }
-.panel{
+.instruction{
     margin:8px;
-    padding:12px;
+    padding:16px 12px;
+    min-height:72px;
     border:1px solid #333;
     border-radius:12px;
     background:#111;
+    font-size:18px;
+    line-height:1.45;
     text-align:left;
 }
-.warning{
-    color:#ff5252;
-    font-weight:bold;
-    font-size:18px;
-}
-.info{color:#fff;font-size:15px;line-height:1.5}
 button{
     border:0;
     border-radius:10px;
-    padding:12px 16px;
-    margin:4px;
+    padding:14px 20px;
+    margin:5px;
     font-weight:bold;
+    font-size:16px;
 }
-#startBtn{background:#00e676;color:#000}
-#stopBtn{background:#ff5252;color:#fff}
-.small{font-size:12px;color:#888}
+#start{background:#00e676;color:#000}
+#stop{background:#ff5252;color:#fff}
+.note{
+    margin:10px;
+    color:#888;
+    font-size:12px;
+    line-height:1.4;
+}
 </style>
 </head>
 
 <body>
+
 <h2>🔊 Asisten Tunanetra</h2>
-<p>Kamera membaca tulisan, mengenali benda, dan memberi petunjuk arah.</p>
+<p>Kamera menjelaskan benda dan tulisan yang terlihat.</p>
 
-<div class="camera-wrap">
+<div class="camera">
     <video id="video" autoplay playsinline muted></video>
-    <canvas id="overlay" class="overlay"></canvas>
+    <canvas id="canvas"></canvas>
 </div>
 
-<div class="status" id="status" role="status" aria-live="polite">Menyiapkan kamera dan model...</div>
-
-<div class="panel">
-    <div id="instruction" class="info" role="status" aria-live="assertive">Tekan Mulai untuk memulai.</div>
+<div id="status" class="status" role="status" aria-live="polite">
+    Tekan MULAI untuk mengaktifkan kamera.
 </div>
 
-<button id="startBtn" type="button" aria-label="Mulai asisten kamera navigasi">▶ MULAI</button>
-<button id="stopBtn" type="button" aria-label="Berhenti dan matikan asisten kamera navigasi">■ BERHENTI</button>
+<div id="instruction" class="instruction" role="status" aria-live="assertive">
+    Belum aktif.
+</div>
 
-<div class="small">
-    Gunakan sebagai alat bantu tambahan. Kamera tidak dapat menjamin bahwa jalur benar-benar aman.
+<button id="start" type="button">▶ MULAI</button>
+<button id="stop" type="button">■ BERHENTI</button>
+
+<div class="note">
+    Alat ini membantu menjelaskan apa yang terdeteksi kamera.
+    Kamera tidak dapat menjamin bahwa jalan benar-benar aman.
 </div>
 
 <script>
+"use strict";
+
 const video = document.getElementById("video");
-const overlay = document.getElementById("overlay");
-const statusText = document.getElementById("status");
-const instruction = document.getElementById("instruction");
-const startBtn = document.getElementById("startBtn");
-const stopBtn = document.getElementById("stopBtn");
+const canvas = document.getElementById("canvas");
+const statusEl = document.getElementById("status");
+const instructionEl = document.getElementById("instruction");
+const startBtn = document.getElementById("start");
+const stopBtn = document.getElementById("stop");
 
 let stream = null;
 let detector = null;
+let running = false;
+let objectBusy = false;
+let ocrBusy = false;
+let lastSpeech = "";
+let lastSpeechTime = 0;
+let lastObjectTime = 0;
+let lastOCRTime = 0;
+let lastSceneKey = "";
+let lastSceneTime = 0;
+
+/* =========================
+   NAMA BENDA
+========================= */
+const NAMES = {
+    person:"orang",
+    bicycle:"sepeda",
+    car:"mobil",
+    motorcycle:"sepeda motor",
+    bus:"bus",
+    truck:"truk",
+    traffic_light:"lampu lalu lintas",
+    stop_sign:"rambu berhenti",
+    bench:"bangku",
+    chair:"kursi",
+    couch:"sofa",
+    bed:"tempat tidur",
+    dining_table:"meja",
+    backpack:"tas",
+    umbrella:"payung",
+    handbag:"tas tangan",
+    suitcase:"koper",
+    bottle:"botol",
+    cup:"gelas",
+    tv:"televisi",
+    laptop:"laptop",
+    cellphone:"handphone",
+    keyboard:"keyboard",
+    mouse:"mouse",
+    book:"buku",
+    clock:"jam",
+    vase:"vas",
+    potted_plant:"tanaman",
+    toilet:"toilet",
+    sink:"wastafel",
+    refrigerator:"kulkas"
+};
+
+/*
+ * Objek yang secara umum relevan sebagai penghalang.
+ * Ini bukan daftar semua bahaya di dunia nyata.
+ */
+const OBSTACLE_CLASSES = new Set([
+    "person","bicycle","car","motorcycle","bus","truck",
+    "bench","chair","couch","dining_table","door","suitcase"
+]);
+
+/* =========================
+   SUARA
+========================= */
+function speak(text, force=false, danger=false){
+    if(!text) return;
+
+    const now = Date.now();
+
+    if(!force){
+        if(text === lastSpeech && now-lastSpeechTime < 5000) return;
+        if(now-lastSpeechTime < 1700) return;
+    }
+
+    lastSpeech = text;
+    lastSpeechTime = now;
+
+    try{
+        if(danger) speechSynthesis.cancel();
+
+        const msg = new SpeechSynthesisUtterance(text);
+        msg.lang = "id-ID";
+        msg.rate = 0.88;
+        msg.pitch = 1;
+        msg.volume = 1;
+        speechSynthesis.speak(msg);
+    }catch(e){
+        console.error("Speech:",e);
+    }
+}
+
+/* =========================
+   TAMPILAN
+========================= */
+function setInstruction(text){
+    instructionEl.textContent = text;
+}
+
+function resizeCanvas(){
+    if(!video.videoWidth) return;
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+}
+
+function drawBoxes(items){
+    resizeCanvas();
+
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    items.forEach(item=>{
+        const [x,y,w,h] = item.bbox;
+
+        ctx.strokeStyle = "#00ff66";
+        ctx.lineWidth = 3;
+        ctx.strokeRect(x,y,w,h);
+
+        ctx.fillStyle = "#00ff66";
+        ctx.font = "bold 17px Arial";
+
+        const label =
+            (NAMES[item.class] || item.class) +
+            " " + Math.round(item.score*100) + "%";
+
+        ctx.fillText(label,x+4,Math.max(20,y+20));
+    });
+}
+
+/* =========================
+   POSISI
+========================= */
+function getPosition(cx, width){
+    const ratio = cx / width;
+
+    if(ratio < 0.35) return "kiri";
+    if(ratio > 0.65) return "kanan";
+    return "tengah";
+}
+
+function getDistance(area){
+    if(area > 0.22) return "sangat dekat";
+    if(area > 0.10) return "dekat";
+    if(area > 0.035) return "sedang";
+    return "jauh";
+}
+
+/*
+ * "Dekat" di sini adalah perkiraan dari ukuran objek
+ * dalam gambar, bukan pengukuran meter.
+ */
+function analyzeObjects(predictions){
+
+    const width = video.videoWidth || 1;
+    const height = video.videoHeight || 1;
+
+    const items = predictions
+        .filter(p => p.score >= 0.48)
+        .map(p=>{
+            const [x,y,w,h] = p.bbox;
+            const cx = x + w/2;
+            const bottom = y+h;
+            const area = (w*h)/(width*height);
+
+            return {
+                ...p,
+                cx,
+                bottom,
+                area,
+                position:getPosition(cx,width),
+                distance:getDistance(area)
+            };
+        });
+
+    if(!items.length){
+        return {
+            key:"kosong",
+            text:"Tidak ada benda yang terdeteksi dengan cukup yakin.",
+            speech:"Saya tidak mendeteksi benda dengan cukup yakin. Tetap berjalan perlahan dan hati-hati.",
+            danger:false
+        };
+    }
+
+    /*
+     * Objek paling penting:
+     * besar + berada di bagian bawah gambar + dekat tengah.
+     */
+    const obstacles = items
+        .filter(x => OBSTACLE_CLASSES.has(x.class))
+        .sort((a,b)=>{
+            const scoreA =
+                a.area*0.65 +
+                (a.bottom/height)*0.25 +
+                (1-Math.abs(a.cx-width/2)/(width/2))*0.10;
+
+            const scoreB =
+                b.area*0.65 +
+                (b.bottom/height)*0.25 +
+                (1-Math.abs(b.cx-width/2)/(width/2))*0.10;
+
+            return scoreB-scoreA;
+        });
+
+    const primary = obstacles[0] || items[0];
+
+    const name = NAMES[primary.class] || primary.class;
+    const pos = primary.position;
+    const dist = primary.distance;
+
+    /*
+     * Benda sangat besar di tengah:
+     * jangan langsung menyuruh ke kiri/kanan.
+     * Katakan berhenti terlebih dahulu.
+     */
+    if(pos === "tengah" && primary.area > 0.22){
+        return {
+            key:`STOP-${primary.class}`,
+            text:`⚠️ BERHENTI — ${name} sangat dekat di depan.`,
+            speech:`Berhenti. Ada ${name} sangat dekat di depan.`,
+            danger:true
+        };
+    }
+
+    /*
+     * Benda cukup besar di tengah:
+     * beri tahu objek dan arah, tetapi tidak mengklaim
+     * sisi kiri/kanan pasti aman.
+     */
+    if(pos === "tengah" && primary.area > 0.10){
+        return {
+            key:`TENGAH-${primary.class}-${dist}`,
+            text:`⚠️ ${name} ${dist} di depan.`,
+            speech:`Ada ${name} ${dist} di depan. Berhenti sejenak dan periksa arah sebelum bergerak.`,
+            danger:dist === "sangat dekat"
+        };
+    }
+
+    if(pos === "kiri"){
+        return {
+            key:`KIRI-${primary.class}-${dist}`,
+            text:`${name} ${dist} di sebelah kiri.`,
+            speech:`Ada ${name} ${dist} di sebelah kiri. Jangan mendekat ke kiri.`,
+            danger:dist === "sangat dekat"
+        };
+    }
+
+    if(pos === "kanan"){
+        return {
+            key:`KANAN-${primary.class}-${dist}`,
+            text:`${name} ${dist} di sebelah kanan.`,
+            speech:`Ada ${name} ${dist} di sebelah kanan. Jangan mendekat ke kanan.`,
+            danger:dist === "sangat dekat"
+        };
+    }
+
+    return {
+        key:`DEPAN-${primary.class}-${dist}`,
+        text:`${name} ${dist} di depan.`,
+        speech:`Ada ${name} ${dist} di depan. Hati-hati.`,
+        danger:false
+    };
+}
+
+/* =========================
+   DETEKSI BENDA
+========================= */
+async function scanObjects(){
+
+    if(!running || !detector || video.readyState !== 4) return;
+    if(objectBusy) return;
+
+    objectBusy = true;
+
+    try{
+        const predictions = await detector.detect(video);
+
+        drawBoxes(predictions);
+
+        const result = analyzeObjects(predictions);
+
+        setInstruction(result.text);
+
+        /*
+         * Hanya mengulang scene yang sama setelah beberapa detik.
+         * Peringatan bahaya tetap boleh diprioritaskan.
+         */
+        const now = Date.now();
+
+        if(
+            result.key !== lastSceneKey ||
+            now-lastSceneTime > 4500 ||
+            result.danger
+        ){
+            lastSceneKey = result.key;
+            lastSceneTime = now;
+
+            speak(result.speech,false,result.danger);
+        }
+
+    }catch(error){
+        console.error("Deteksi benda:",error);
+    }
+
+    objectBusy = false;
+}
+
+/* =========================
+   OCR
+========================= */
+function cleanText(text){
+    return text
+        .replace(/[^\p{L}\p{N}\s.,!?%:/()\-]/gu," ")
+        .replace(/\s+/g," ")
+        .trim();
+}
+
+async function scanText(){
+
+    if(!running || video.readyState !== 4) return;
+    if(ocrBusy || objectBusy) return;
+
+    ocrBusy = true;
+
+    try{
+        const temp = document.createElement("canvas");
+        temp.width = video.videoWidth;
+        temp.height = video.videoHeight;
+
+        const ctx = temp.getContext("2d");
+        ctx.drawImage(video,0,0);
+
+        const result = await Tesseract.recognize(temp,"ind");
+        const text = cleanText(result.data.text);
+
+        if(text.length >= 3){
+
+            setInstruction("Tulisan yang terlihat: " + text);
+
+            speak(
+                `Tulisan yang terlihat: ${text}`,
+                false,
+                false
+            );
+        }
+
+    }catch(error){
+        console.error("OCR:",error);
+    }
+
+    ocrBusy = false;
+}
+
+/* =========================
+   LOOP
+========================= */
+function processingLoop(){
+
+    if(!running) return;
+
+    const now = Date.now();
+
+    /*
+     * Deteksi benda adalah fungsi utama navigasi.
+     */
+    if(
+        now-lastObjectTime >= 800 &&
+        !objectBusy &&
+        !ocrBusy
+    ){
+        lastObjectTime = now;
+        scanObjects();
+    }
+
+    /*
+     * OCR lebih jarang supaya tidak mengganggu navigasi.
+     */
+    if(
+        now-lastOCRTime >= 9000 &&
+        !objectBusy &&
+        !ocrBusy
+    ){
+        lastOCRTime = now;
+        scanText();
+    }
+
+    requestAnimationFrame(processingLoop);
+}
+
+/* =========================
+   KAMERA
+========================= */
+async function startCamera(){
+
+    if(running) return;
+
+    try{
+
+        statusEl.textContent = "Membuka kamera...";
+
+        stream = await navigator.mediaDevices.getUserMedia({
+            audio:false,
+            video:{
+                facingMode:{ideal:"environment"},
+                width:{ideal:1280},
+                height:{ideal:720}
+            }
+        });
+
+        video.srcObject = stream;
+
+        await video.play();
+
+        resizeCanvas();
+
+        statusEl.textContent = "Memuat pengenalan benda...";
+
+        if(!detector){
+            detector = await cocoSsd.load();
+        }
+
+        running = true;
+
+        statusEl.textContent =
+            "Kamera aktif. Arahkan kamera ke depan.";
+
+        setInstruction(
+            "Arahkan kamera ke jalan atau benda di depan."
+        );
+
+        speak(
+            "Kamera aktif. Arahkan kamera ke depan. Berjalan perlahan dan dengarkan peringatan.",
+            true
+        );
+
+        requestAnimationFrame(processingLoop);
+
+    }catch(error){
+
+        console.error(error);
+
+        statusEl.textContent =
+            "Kamera gagal dibuka. Berikan izin kamera dan pastikan internet tersedia.";
+
+        setInstruction(
+            "Kamera belum aktif."
+        );
+
+        speak(
+            "Kamera gagal dibuka. Periksa izin kamera dan koneksi internet.",
+            true,
+            true
+        );
+    }
+}
+
+function stopCamera(){
+
+    running = false;
+    objectBusy = false;
+    ocrBusy = false;
+
+    if(stream){
+        stream.getTracks().forEach(track=>track.stop());
+        stream = null;
+    }
+
+    video.srcObject = null;
+
+    speechSynthesis.cancel();
+
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    statusEl.textContent = "Kamera berhenti.";
+    setInstruction("Tekan MULAI untuk menjalankan kembali.");
+
+    lastSceneKey = "";
+    lastSpeech = "";
+}
+
+/* =========================
+   EVENT
+========================= */
+startBtn.addEventListener("click",startCamera);
+stopBtn.addEventListener("click",stopCamera);
+
+window.addEventListener("resize",resizeCanvas);
+video.addEventListener("loadedmetadata",resizeCanvas);
+</script>
+
+</body>
+</html>
 let running = false;
 let processing = false;
 let lastSpoken = "";
