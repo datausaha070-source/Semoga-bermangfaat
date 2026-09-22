@@ -575,7 +575,19 @@ async function readText(){
 ========================================================= */
 async function describeEnvironment(){
 
- if(!running||detecting||reading)return;
+ if(!running)return;
+
+ if(!detector){
+  show("Pengenalan benda belum siap.");
+  speak(
+   "Pengenalan benda belum siap. Periksa koneksi internet lalu coba lagi.",
+   true,
+   true
+  );
+  return;
+ }
+
+ if(detecting||reading)return;
 
  /*
   * Paksa satu deteksi baru supaya tombol
@@ -602,7 +614,8 @@ function loop(){
  if(
   now-lastDetect>=800&&
   !detecting&&
-  !reading
+  !reading&&
+  detector
  ){
 
   lastDetect=now;
@@ -616,7 +629,8 @@ function loop(){
  if(
   now-lastAutoRead>=12000&&
   !detecting&&
-  !reading
+  !reading&&
+  detector
  ){
 
   lastAutoRead=now;
@@ -629,10 +643,73 @@ function loop(){
 /* =========================================================
    MULAI
 ========================================================= */
+async function loadDetectionModel(){
+
+ statusEl.textContent="Menyiapkan mesin pengenalan benda...";
+
+ try{
+
+  if(typeof tf==="undefined"){
+   throw new Error("TensorFlow.js tidak termuat");
+  }
+
+  if(typeof cocoSsd==="undefined"){
+   throw new Error("COCO-SSD tidak termuat");
+  }
+
+  /*
+   * Siapkan TensorFlow terlebih dahulu.
+   * WebGL biasanya lebih cepat pada HP.
+   * Jika WebGL tidak tersedia, gunakan CPU.
+   */
+  try{
+   const backends=tf.getBackend();
+   if(backends!=="webgl" && tf.findBackend("webgl")){
+    await tf.setBackend("webgl");
+   }
+  }catch(e){
+   console.warn("WebGL tidak tersedia, gunakan backend lain.",e);
+  }
+
+  await tf.ready();
+
+  detector=await cocoSsd.load({
+   base:"lite_mobilenet_v2"
+  });
+
+  return true;
+
+ }catch(error){
+
+  console.error("MODEL GAGAL:",error);
+
+  detector=null;
+
+  statusEl.textContent=
+   "Kamera aktif — model pengenalan belum siap.";
+
+  show(
+   "Kamera sudah aktif, tetapi pengenalan benda belum siap."
+  );
+
+  speak(
+   "Kamera sudah aktif. Pengenalan benda belum siap. Periksa koneksi internet lalu coba lagi.",
+   true,
+   true
+  );
+
+  return false;
+ }
+}
+
 async function startAssistant(){
 
  if(running)return;
 
+ /*
+  * TAHAP 1: kamera.
+  * Kesalahan di sini memang berarti kamera gagal.
+  */
  try{
 
   statusEl.textContent="Membuka kamera...";
@@ -653,53 +730,81 @@ async function startAssistant(){
 
   resizeCanvas();
 
-  statusEl.textContent=
-   "Memuat pengenalan benda...";
-
-  if(!detector){
-   detector=await cocoSsd.load();
-  }
-
-  running=true;
-  previousObjects=[];
-  lastScene="";
-  lastSceneAt=0;
-  lastDetect=0;
-
-  statusEl.textContent=
-   "AKTIF — kamera menghadap ke depan.";
-
-  show(
-   "Arahkan kamera ke depan. Berjalan perlahan."
-  );
-
-  speak(
-   "Asisten aktif. Arahkan kamera ke depan. Berjalan perlahan. Jika saya mengatakan berhenti, berhenti.",
-   true,
-   false
-  );
-
-  startVoiceCommands();
-
-  requestAnimationFrame(loop);
-
  }catch(error){
 
-  console.error(error);
+  console.error("KAMERA GAGAL:",error);
 
   statusEl.textContent=
    "Kamera gagal dibuka.";
 
   show(
-   "Periksa izin kamera dan koneksi internet."
+   "Kamera gagal dibuka. Periksa izin kamera browser."
   );
 
   speak(
-   "Kamera gagal dibuka. Periksa izin kamera dan koneksi internet.",
+   "Kamera gagal dibuka. Periksa izin kamera browser.",
    true,
    true
   );
+
+  return;
  }
+
+ /*
+  * Kamera SUDAH berhasil.
+  * Tandai running sebelum memuat model agar
+  * pengguna tetap dapat melihat kamera.
+  */
+ running=true;
+ previousObjects=[];
+ lastScene="";
+ lastSceneAt=0;
+ lastDetect=0;
+
+ statusEl.textContent=
+  "Kamera aktif. Menyiapkan pengenalan benda...";
+
+ show(
+  "Kamera aktif. Menyiapkan pengenalan benda."
+ );
+
+ speak(
+  "Kamera aktif. Sebentar, saya menyiapkan pengenalan benda.",
+  true,
+  false
+ );
+
+ /*
+  * TAHAP 2: model AI.
+  * Kegagalan model tidak lagi dianggap kamera gagal.
+  */
+ const modelReady=await loadDetectionModel();
+
+ if(!modelReady){
+
+  /*
+   * Kamera tetap aktif, tetapi jangan berpura-pura
+   * bahwa deteksi benda sedang berjalan.
+   */
+  return;
+ }
+
+ statusEl.textContent=
+  "AKTIF — kamera dan pengenalan benda siap.";
+
+ show(
+  "Siap. Arahkan kamera ke depan dan berjalan perlahan."
+ );
+
+ speak(
+  "Pengenalan benda siap. Arahkan kamera ke depan. Berjalan perlahan. Jika saya mengatakan berhenti, berhenti.",
+  true,
+  false
+ );
+
+ startVoiceCommands();
+
+ requestAnimationFrame(loop);
 }
 
 /* =========================================================
